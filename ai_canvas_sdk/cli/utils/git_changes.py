@@ -58,6 +58,18 @@ def top_level_dirs(paths: list[str]) -> list[str]:
     return sorted(dirs)
 
 
+def changed_files_by_folder(repo_root: str, base: str, head: str) -> dict[str, list[str]]:
+    """변경 경로를 repo-root 기준으로 반환한다. 루트의 파일은 제외한다."""
+    # NUL 구분자로 원래 경로를 보존한다. 이름 변경은 삭제와 추가로 집계한다.
+    out = _run_git(repo_root, ["diff", "--name-only", "-z", "--no-renames", base, head, "--"])
+    folders: dict[str, list[str]] = {}
+    for path in out.split("\0"):
+        folder, separator, _ = path.partition("/")
+        if separator:
+            folders.setdefault(folder, []).append(path)
+    return folders
+
+
 def all_node_folders(repo_root: str) -> list[str]:
     """레포 루트 바로 아래에서 ``main.py`` 를 가진 top-level 폴더 이름 목록."""
     root = Path(repo_root)

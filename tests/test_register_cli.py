@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_canvas_sdk.cli import register as reg
+from ai_canvas_sdk.cli import main, register as reg
 from ai_canvas_sdk.cli.utils import git_changes
 
 
@@ -52,14 +52,16 @@ class FakeHttp:
     def __init__(self):
         self.routes: dict[str, list] = {}
         self.requests: list = []
+        self.timeouts: list[float] = []
 
-    def add(self, path_suffix: str, status: int, body: dict, *, times: int = 1):
+    def add(self, path_suffix: str, status: int, body: dict | bytes, *, times: int = 1):
         self.routes.setdefault(path_suffix, [])
         for _ in range(times):
             self.routes[path_suffix].append((status, body))
 
-    def __call__(self, req, *args, **kwargs):
+    def __call__(self, req, *, timeout):
         self.requests.append(req)
+        self.timeouts.append(timeout)
         url = req.full_url if hasattr(req, "full_url") else str(req)
         for suffix, queue in self.routes.items():
             if url.endswith(suffix) or suffix in url:
@@ -67,7 +69,8 @@ class FakeHttp:
                     raise AssertionError(f"no more fake responses for {suffix}")
                 status, body = queue.pop(0)
                 if status == 401 or status >= 400:
-                    err = urllib.error.HTTPError(url, status, "err", {}, io.BytesIO(json.dumps(body).encode()))
+                    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                    err = urllib.error.HTTPError(url, status, "err", {}, io.BytesIO(raw))
                     raise err
                 return _FakeResp(status, body)
         raise AssertionError(f"unexpected URL: {url}")
@@ -115,15 +118,33 @@ def test_parse_req_txt_absent(tmp_path):
 # --------------------------------------------------------------------------- #
 # git changed-folder detection
 # --------------------------------------------------------------------------- #
-def _git(repo: Path, *args: str) -> str:
+def _git(repo: Path, *args: str, input_text: str | None = None) -> str:
     out = subprocess.run(
         ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
         capture_output=True,
         text=True,
+        input=input_text,
     )
     if out.returncode != 0:
         raise AssertionError(f"git {args} failed: {out.stderr}")
     return out.stdout.strip()
+
+
+def _snapshot(repo: Path) -> str:
+    """작업 파일의 트리 객체를 만든다. Git index와 HEAD는 갱신하지 않는다."""
+    def write_tree(folder: Path) -> str:
+        entries = []
+        for path in folder.iterdir():
+            if path.name == ".git":
+                continue
+            if path.is_dir():
+                entries.append(f"040000 tree {write_tree(path)}\t{path.name}\0")
+            else:
+                blob = _git(repo, "hash-object", "-w", "--", str(path))
+                entries.append(f"100644 blob {blob}\t{path.name}\0")
+        return _git(repo, "mktree", "-z", input_text="".join(entries))
+
+    return write_tree(repo)
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
@@ -134,9 +155,7 @@ def test_changed_folder_detection(tmp_path):
     _write_node(repo / "node_a", "node_a")
     _write_node(repo / "node_b", "node_b")
     (repo / "rootfile.txt").write_text("x", encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "base")
-    base = _git(repo, "rev-parse", "HEAD")
+    base = _snapshot(repo)
 
     # change node_a, delete node_b, add a root-level file (out-of-folder)
     (repo / "node_a" / "main.py").write_text(
@@ -144,9 +163,7 @@ def test_changed_folder_detection(tmp_path):
     )
     shutil.rmtree(repo / "node_b")
     (repo / "rootfile2.txt").write_text("y", encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "head")
-    head = _git(repo, "rev-parse", "HEAD")
+    head = _snapshot(repo)
 
     paths = git_changes.changed_paths(str(repo), base, head)
     dirs = git_changes.top_level_dirs(paths)
@@ -157,6 +174,10 @@ def test_changed_folder_detection(tmp_path):
     args = argparse.Namespace(changed=True, base=base, head=head, repo_root=str(repo), target=None)
     resolved = reg._resolve_folders(args)
     assert [p.name for p in resolved] == ["node_a"]
+    assert git_changes.changed_files_by_folder(str(repo), base, head) == {
+        "node_a": ["node_a/main.py"],
+        "node_b": ["node_b/main.py"],
+    }
 
 
 def test_is_unresolved_base():
@@ -166,24 +187,19 @@ def test_is_unresolved_base():
     assert not git_changes.is_unresolved_base("abc123")
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
 def test_first_push_zero_base_registers_all(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q")
+    repo = tmp_path
     _write_node(repo / "node_a", "node_a")
     _write_node(repo / "node_b", "node_b")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "base")
     args = argparse.Namespace(changed=True, base="0" * 40, head="HEAD", repo_root=str(repo), target=None)
     resolved = sorted(p.name for p in reg._resolve_folders(args))
     assert resolved == ["node_a", "node_b"]
 
 
 def test_git_diff_error_fails_loud(tmp_path):
-    # non-git directory -> changed_paths raises GitDiffError
+    # 해석할 수 없는 기준 커밋은 GitDiffError 를 발생시킨다.
     with pytest.raises(git_changes.GitDiffError):
-        git_changes.changed_paths(str(tmp_path), "deadbeef", "HEAD")
+        git_changes.changed_files_by_folder(str(tmp_path), "deadbeef", "HEAD")
     # _resolve_folders surfaces it as a loud RegisterError (caller returns non-zero, never silent)
     args = argparse.Namespace(changed=True, base="deadbeef", head="HEAD", repo_root=str(tmp_path), target=None)
     with pytest.raises(reg.RegisterError):
@@ -196,7 +212,7 @@ def test_git_diff_error_fails_loud(tmp_path):
 def test_folder_name_matches_schema_name_ok(tmp_path, monkeypatch):
     folder = tmp_path / "good_node"
     _write_node(folder, "good_node")
-    monkeypatch.setattr(reg, "register_node", lambda *a, **k: "task-1")
+    monkeypatch.setattr(reg, "register_node", lambda *a, **k: ("task-1", None))
     monkeypatch.setattr(reg, "poll_task", lambda *a, **k: "completed")
     # should not raise
     reg.register_one_folder(folder, base_url="http://x", get_token=lambda: "t", reauth=lambda: "t", interval=0, timeout=1)
@@ -228,8 +244,8 @@ def test_cli_login_bad_credentials(fake_http):
 
 def test_register_request_shape(fake_http):
     fake_http.add(reg.REGISTER_PATH, 200, {"taskId": "abc", "status": "pending"})
-    task_id = reg.register_node("http://api", "tok", "print('x')", ["pandas==2.0"])
-    assert task_id == "abc"
+    registration = reg.register_node("http://api", "tok", "print('x')", ["pandas==2.0"])
+    assert registration == ("abc", None)
     sent = fake_http.requests[-1]
     assert sent.method == "POST"
     assert sent.full_url.endswith(reg.REGISTER_PATH)
@@ -290,7 +306,7 @@ def _base_args(**over):
         changed=False,
         base=None,
         head=None,
-        repo_root=".",
+        repo_root=None,
         base_url="http://api",
         client_id="cid",
         client_secret="sec",
@@ -369,7 +385,7 @@ def test_dynamic_name_skips_validation_and_proceeds(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     called = {"register": 0}
-    monkeypatch.setattr(reg, "register_node", lambda *a, **k: called.__setitem__("register", 1) or "t")
+    monkeypatch.setattr(reg, "register_node", lambda *a, **k: called.__setitem__("register", 1) or ("t", None))
     monkeypatch.setattr(reg, "poll_task", lambda *a, **k: "completed")
     # name 정적 확정 불가 → 검증 생략하고 등록 진행 (거짓 실패 없음)
     reg.register_one_folder(folder, base_url="http://x", get_token=lambda: "t", reauth=lambda: "t", interval=0, timeout=1)
@@ -459,7 +475,7 @@ def test_register_one_folder_reauths_on_register_401(tmp_path, monkeypatch):
         calls["register"] += 1
         if calls["register"] == 1:
             raise reg.RegisterHTTPError("등록 요청 실패 (HTTP 401)", 401, {"detail": "expired"})
-        return "task-1"
+        return "task-1", None
 
     def reauth():
         calls["reauth"] += 1
@@ -509,3 +525,375 @@ def test_send_non_json_200_preserved_as_detail(monkeypatch):
     status, body = reg._send(urllib.request.Request("http://api"))
     assert status == 200
     assert body == {"detail": "<html>oops</html>"}
+
+
+# --------------------------------------------------------------------------- #
+# UI publishing
+# --------------------------------------------------------------------------- #
+_UI_BYTES = b"// UTF-8: \xeb\x85\xb8\xeb\x93\x9c\r\n"
+
+
+def _queue_node_registration(fake_http, **response):
+    fake_http.add(reg.REGISTER_PATH, 200, {"taskId": "abc", "status": "pending", **response})
+    fake_http.add(reg.TASK_PATH.format(task_id="abc"), 200, {"status": "completed"})
+
+
+def _queue_ui_upload(fake_http, name, result="updated"):
+    fake_http.add(
+        f"/admin/custom-node-ci/ui/{name}",
+        200,
+        {"id": "ui-id", "fileName": "ui.js", "version": "1.0.3", "result": result},
+    )
+
+
+def _request_methods(fake_http):
+    return [request.method for request in fake_http.requests]
+
+
+def test_current_directory_target_uses_resolved_folder_name(tmp_path, monkeypatch, fake_http, capsys):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    monkeypatch.chdir(folder)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    _queue_ui_upload(fake_http, folder.name)
+
+    assert reg.run_register(_base_args(target=".")) == 0
+    assert _request_methods(fake_http) == ["POST", "POST", "GET", "PUT"]
+    assert "[OK] node_a: node=completed ui=updated (v1.0.3)" in capsys.readouterr().out
+
+
+def test_single_target_without_repo_root_publishes_ui_from_outside_repo(tmp_path, monkeypatch, fake_http, capsys):
+    folder = tmp_path / "repo" / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    _queue_ui_upload(fake_http, folder.name)
+
+    assert main([
+        "register", str(folder), "--base-url", "http://api", "--client-id", "cid",
+        "--client-secret", "sec", "--poll-interval", "0",
+    ]) == 0
+    assert _request_methods(fake_http) == ["POST", "POST", "GET", "PUT"]
+    assert fake_http.requests[-1].data == _UI_BYTES
+    assert "[OK] node_a: node=completed ui=updated (v1.0.3)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("location", ["inside", "outside", "missing", "directory"])
+def test_rejects_non_regular_ui_file(tmp_path, fake_http, capsys, location):
+    repo = tmp_path / "repo"
+    folder = repo / "node_a"
+    _write_node(folder, folder.name)
+    ui = folder / "ui.js"
+    if location == "directory":
+        ui.mkdir()
+    else:
+        destination = (repo if location == "inside" else tmp_path) / "placeholder.js"
+        if location != "missing":
+            destination.write_bytes(_UI_BYTES)
+        ui.symlink_to(destination)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    _queue_ui_upload(fake_http, folder.name)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(repo))) == 1
+    assert fake_http.requests == []
+    assert "[FAIL] node_a: node=skipped ui=failed: ui.js 는 심볼릭 링크가 아닌 일반 파일이어야 합니다." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["single", "first-push"])
+def test_rejects_linked_node_folder(tmp_path, fake_http, capsys, changed):
+    repo = tmp_path / "repo"
+    folder = repo / "node_a"
+    destination = repo / "nested" / folder.name
+    _write_node(destination, folder.name)
+    (destination / "ui.js").write_bytes(_UI_BYTES)
+    folder.symlink_to(destination, target_is_directory=True)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    _queue_ui_upload(fake_http, folder.name)
+
+    args = _base_args(target=str(folder), repo_root=str(repo), changed=changed, base="0" * 40)
+    assert reg.run_register(args) == 1
+    assert fake_http.requests == []
+    assert "[FAIL] node_a: node=skipped ui=failed: 노드 폴더는 심볼릭 링크일 수 없습니다." in capsys.readouterr().err
+
+
+def test_rejects_ui_from_single_target_outside_repo_root(tmp_path, fake_http, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    folder = tmp_path / "repo-other" / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    _queue_ui_upload(fake_http, folder.name)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(repo))) == 1
+    assert fake_http.requests == []
+    assert "[FAIL] node_a: node=skipped ui=failed: ui.js 는 --repo-root 안에 있어야 합니다." in capsys.readouterr().err
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+@pytest.mark.parametrize(
+    ("change", "methods", "message"),
+    [
+        ("ui-only", ["POST", "PUT"], "[OK] node_a: node=skipped ui=updated (v1.0.3)"),
+        ("ui-deleted", [], "ui.js 삭제됨 — 서버 UI 는 유지된다"),
+        ("node-and-ui", ["POST", "POST", "GET", "PUT"], "[OK] node_a: node=completed ui=updated (v1.0.3)"),
+        ("node-only-with-ui", ["POST", "POST", "GET", "PUT"], "[OK] node_a: node=completed ui=updated (v1.0.3)"),
+        ("node-only-without-ui", ["POST", "POST", "GET"], "[OK] node_a: node=completed ui=none"),
+        ("folder-deleted", [], "main.py 없음"),
+    ],
+    ids=["ui-only", "ui-deleted", "node-and-ui", "node-only-with-ui", "node-only-without-ui", "folder-deleted"],
+)
+def test_changed_ui_publishing(tmp_path, fake_http, capsys, change, methods, message):
+    _git(tmp_path, "init", "-q")
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    ui = folder / "ui.js"
+    if change != "node-only-without-ui":
+        ui.write_bytes(b"// Old UI")
+    base = _snapshot(tmp_path)
+
+    if change in ("ui-only", "node-and-ui"):
+        ui.write_bytes(_UI_BYTES)
+    if change == "ui-deleted":
+        ui.unlink()
+    if change.startswith("node-"):
+        (folder / "req.txt").write_text("pandas==2.0\n", encoding="utf-8")
+    if change == "folder-deleted":
+        shutil.rmtree(folder)
+    head = _snapshot(tmp_path)
+
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http, nodeName=folder.name)
+    _queue_ui_upload(fake_http, folder.name)
+    args = _base_args(changed=True, repo_root=str(tmp_path), base=base, head=head)
+
+    assert reg.run_register(args) == 0
+    assert _request_methods(fake_http) == methods
+    output = capsys.readouterr().out
+    assert message in output
+    if change == "ui-deleted":
+        assert "node=skipped ui=none" in output
+
+
+@pytest.mark.parametrize(
+    ("response", "result", "changed"),
+    [
+        ({"nodeName": "node_a", "node_name": "wrong_node"}, "created", False),
+        ({"node_name": "node_a"}, "updated", True),
+        ({}, "unchanged", False),
+    ],
+    ids=["single-camel-case", "first-push-snake-case", "single-folder-fallback"],
+)
+def test_uploads_raw_ui_after_registration(tmp_path, fake_http, capsys, response, result, changed):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http, **response)
+    _queue_ui_upload(fake_http, folder.name, result)
+    options = {"changed": True, "base": "0" * 40} if changed else {"target": str(folder)}
+
+    assert reg.run_register(_base_args(repo_root=str(tmp_path), **options)) == 0
+    assert _request_methods(fake_http) == ["POST", "POST", "GET", "PUT"]
+    upload = fake_http.requests[-1]
+    assert upload.full_url == "http://api/admin/custom-node-ci/ui/node_a"
+    assert upload.get_header("Authorization") == "Bearer tok"
+    assert upload.get_header("Content-type") == "application/javascript"
+    assert upload.data == _UI_BYTES
+    assert f"[OK] node_a: node=completed ui={result} (v1.0.3)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name_key", ["nodeName", "node_name"])
+def test_upload_rejects_mismatched_registration_name(tmp_path, fake_http, capsys, name_key):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http, **{name_key: "other"})
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(tmp_path))) == 1
+    assert _request_methods(fake_http) == ["POST", "POST", "GET"]
+    assert "[FAIL] node_a: node=completed ui=failed: ui.js 대상 이름 불일치" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+@pytest.mark.parametrize(
+    ("folder_name", "schema_name", "message"),
+    [
+        ("node_a", "other", "ui.js 대상 이름 불일치"),
+        ("node_a", None, "NodeSchema.name 을 정적으로"),
+        ("노드", "노드", "ui.js 대상 이름 형식"),
+        ("x" * 129, "x" * 129, "ui.js 대상 이름 형식"),
+    ],
+    ids=["mismatch", "dynamic", "invalid-characters", "too-long"],
+)
+def test_ui_only_rejects_invalid_name(tmp_path, fake_http, capsys, folder_name, schema_name, message):
+    _git(tmp_path, "init", "-q")
+    folder = tmp_path / folder_name
+    _write_node(folder, schema_name or folder_name)
+    if schema_name is None:
+        main_py = folder / "main.py"
+        main_py.write_text(
+            main_py.read_text(encoding="utf-8").replace(f"name={folder_name!r}", "name=type(self).__name__"),
+            encoding="utf-8",
+        )
+    base = _snapshot(tmp_path)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    head = _snapshot(tmp_path)
+
+    assert reg.run_register(_base_args(changed=True, repo_root=str(tmp_path), base=base, head=head)) == 1
+    assert fake_http.requests == []
+    assert f"[FAIL] {folder_name}: node=skipped ui=failed: {message}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("submit_status", "poll_status", "message"),
+    [
+        (403, None, "등록 요청 실패"),
+        (200, None, "등록 거부"),
+        (200, "failed", "등록 실패"),
+        (200, "pending", "등록 타임아웃"),
+    ],
+    ids=["http-error", "rejected", "failed-task", "timeout"],
+)
+def test_failed_registration_never_uploads_ui(tmp_path, fake_http, capsys, submit_status, poll_status, message):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    fake_http.add(reg.REGISTER_PATH, submit_status, {"taskId": "abc", "status": "pending" if poll_status else "failed"})
+    if poll_status:
+        fake_http.add(reg.TASK_PATH.format(task_id="abc"), 200, {"status": poll_status})
+
+    assert reg.run_register(_base_args(target=str(folder), poll_timeout=0)) == 1
+    assert "PUT" not in _request_methods(fake_http)
+    output = capsys.readouterr().err
+    assert f"[FAIL] node_a: node=failed: {message}" in output
+    assert "ui=skipped" in output
+
+
+@pytest.mark.parametrize("too_large", [True, False], ids=["exceeds-limit", "exact-limit"])
+def test_ui_upload_size_limit(tmp_path, fake_http, capsys, too_large):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    limit = 5 * 1024 * 1024
+    (folder / "ui.js").write_bytes(b"x" * (limit + too_large))
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    if not too_large:
+        _queue_ui_upload(fake_http, folder.name)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(tmp_path))) == int(too_large)
+    if too_large:
+        assert "PUT" not in _request_methods(fake_http)
+        assert "ui=failed: ui.js 크기가 5 MiB 를 초과합니다." in capsys.readouterr().err
+    else:
+        upload = fake_http.requests[-1]
+        assert upload.method == "PUT"
+        assert len(upload.data) == limit
+        assert fake_http.timeouts == [30, 30, 30, 120]
+
+
+def test_ui_read_error_is_counted(tmp_path, fake_http, monkeypatch, capsys):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    ui = folder / "ui.js"
+    ui.write_bytes(_UI_BYTES)
+    os_open = reg.os.open
+
+    def open_path(path, flags, *args, **kwargs):
+        if path == ui:
+            assert flags == reg.os.O_RDONLY | getattr(reg.os, "O_NOFOLLOW", 0)
+            raise OSError("UI read failed")
+        return os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(reg.os, "open", open_path)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(tmp_path))) == 1
+    assert "PUT" not in _request_methods(fake_http)
+    assert "UI read failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("second_401", [False, True], ids=["retry-succeeds", "retry-stops"])
+def test_ui_upload_reauths_once(tmp_path, fake_http, capsys, second_401):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "stale"})
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "fresh"})
+    _queue_node_registration(fake_http)
+    ui_path = "/admin/custom-node-ci/ui/node_a"
+    fake_http.add(ui_path, 401, {"detail": "expired"})
+    if second_401:
+        fake_http.add(ui_path, 401, {"detail": "still expired"})
+    else:
+        _queue_ui_upload(fake_http, folder.name)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(tmp_path))) == int(second_401)
+    assert _request_methods(fake_http) == ["POST", "POST", "GET", "PUT", "POST", "PUT"]
+    assert fake_http.timeouts == [30, 30, 30, 120, 30, 120]
+    uploads = [request for request in fake_http.requests if request.method == "PUT"]
+    assert [request.get_header("Authorization") for request in uploads] == ["Bearer stale", "Bearer fresh"]
+    assert [request.data for request in uploads] == [_UI_BYTES, _UI_BYTES]
+    if second_401:
+        assert "HTTP 401" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "messages"),
+    [
+        (404, {"code": "404119", "msg": {"ko": "노드 없음", "en": "missing"}},
+         ("노드 없음", "같은 이름의 노드가 등록돼 있지 않다")),
+        (403, {"code": "403000", "msg": {"en": "Admin-managed node"}}, ("Admin-managed node",)),
+        (409, {"code": "409000", "detail": "Concurrent update"}, ("409000", "Concurrent update")),
+        (404, {"detail": "Not Found"}, ("backend 에 UI CI 경로가 없다. backend 버전과 base URL 을 확인한다",)),
+        (404, b"Not Found", ("HTTP 404", "Not Found")),
+        (404, b"<html>Not Found</html>", ("HTTP 404", "<html>Not Found</html>")),
+        (413, {"detail": "Payload too large"}, ("HTTP 413", "Payload too large")),
+    ],
+    ids=["missing-node", "admin-managed", "domain-body", "old-backend", "text-404", "html-404", "too-large"],
+)
+def test_ui_upload_error_message(tmp_path, fake_http, capsys, status, body, messages):
+    folder = tmp_path / "node_a"
+    _write_node(folder, folder.name)
+    (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http)
+    fake_http.add("/admin/custom-node-ci/ui/node_a", status, body)
+
+    assert reg.run_register(_base_args(target=str(folder), repo_root=str(tmp_path))) == 1
+    output = capsys.readouterr().err
+    assert "[FAIL] node_a: node=completed ui=failed:" in output
+    for message in messages:
+        assert message in output
+    if not isinstance(body, dict):
+        assert "backend 에 UI CI 경로가 없다" not in output
+
+
+def test_partial_ui_failure_reports_both_folders(tmp_path, fake_http, capsys):
+    for name in ("node_a", "node_b"):
+        folder = tmp_path / name
+        _write_node(folder, name)
+        (folder / "ui.js").write_bytes(_UI_BYTES)
+    fake_http.add(reg.TOKEN_PATH, 200, {"access_token": "tok"})
+    _queue_node_registration(fake_http, nodeName="node_a")
+    _queue_node_registration(fake_http, nodeName="node_b")
+    fake_http.add("/admin/custom-node-ci/ui/node_a", 409, {"detail": "Concurrent update"})
+    _queue_ui_upload(fake_http, "node_b", "unchanged")
+
+    assert reg.run_register(_base_args(changed=True, base="0" * 40, repo_root=str(tmp_path))) == 1
+    output = capsys.readouterr()
+    assert "[FAIL] node_a: node=completed ui=failed: HTTP 409" in output.err
+    assert "[OK] node_b: node=completed ui=unchanged (v1.0.3)" in output.out
+    assert "1/2" in output.err
