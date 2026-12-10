@@ -9,6 +9,8 @@
 - 값은 노드 코드가 아니라 관리자가 Secret Store 에 등록하고, 실행 시 `ctx.get_secret()` 으로만 꺼낸다.
 - `dependencies=["requests"]` : 외부 패키지를 스키마에 선언. `import requests` 는 실행 시점 지연 import.
 - secret 값은 로그·출력 포트 어디에도 노출하지 않는다(로그에는 건수 등 메타데이터만).
+- secret 을 실어 보내는 주소(`ENDPOINT`)는 코드에 고정하고 리다이렉트를 따르지 않는다.
+  주소를 파라미터로 받으면 노드를 쓰는 사람이 자기 서버로 바꿔 키를 받아 갈 수 있다.
 
 주의: 응답 파싱(`response.body.items.item`)은 data.go.kr 공통 JSON 응답 구조를 가정한 것으로,
       실제 엔드포인트 규격에 맞춰 조정이 필요할 수 있습니다.
@@ -30,6 +32,9 @@ from ai_canvas_sdk import (
     PortTypeEnum,
     PositionEnum,
 )
+
+# secret 을 보내는 주소는 코드에 고정한다. 다른 API 를 쓰려면 이 값을 바꿔 노드를 다시 등록한다.
+ENDPOINT = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
 
 
 class PublicDataNode(CustomNode):
@@ -53,14 +58,6 @@ class PublicDataNode(CustomNode):
                 ],
                 params=[
                     Parameter(
-                        text="엔드포인트 URL",
-                        name="endpoint",
-                        form_type="input",
-                        value="https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst",
-                        value_type="string",
-                        is_tab=True,
-                    ),
-                    Parameter(
                         text="조회 행 수",
                         name="num_of_rows",
                         form_type="numCount",
@@ -81,15 +78,14 @@ class PublicDataNode(CustomNode):
         # 1) secret 조회 — 값은 로그·출력 어디에도 노출하지 않는다
         api_key = ctx.get_secret("public_data_api_key")
 
-        endpoint = parameters.get("endpoint")
         num_of_rows = int(parameters.get("num_of_rows", 100))
 
-        ctx.log_info(f"공공 API 호출: {endpoint} (numOfRows={num_of_rows})")  # 키는 로그에 남기지 않음
+        ctx.log_info(f"공공 API 호출: {ENDPOINT} (numOfRows={num_of_rows})")  # 키는 로그에 남기지 않음
         ctx.progress(0.2)
 
         # 2) serviceKey 로 인증(data.go.kr 규격), _type=json 으로 JSON 응답 요청
         resp = requests.get(
-            endpoint,
+            ENDPOINT,
             params={
                 "serviceKey": api_key,
                 "numOfRows": num_of_rows,
@@ -97,7 +93,10 @@ class PublicDataNode(CustomNode):
                 "_type": "json",
             },
             timeout=30,
+            allow_redirects=False,  # 리다이렉트를 따르면 키가 담긴 요청이 다른 주소로 갈 수 있다
         )
+        if resp.is_redirect:
+            raise RuntimeError(f"공공 API 가 리다이렉트로 응답했습니다 (HTTP {resp.status_code})")
         resp.raise_for_status()
         ctx.progress(0.6)
 

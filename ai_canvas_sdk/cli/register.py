@@ -3,12 +3,13 @@
 흐름 (Flow A push):
   1. client_id/client_secret 로 단기 TTL bearer 토큰 획득 (POST /admin/custom-node-ci/token)
   2. 등록할 top-level 노드 폴더 결정 (단일 target, 또는 --changed git diff)
-  3. 폴더마다: main.py 의 NodeSchema.name == 폴더명 검증 → req.txt 파싱 → 등록 요청
+  3. 폴더마다: ui.js 검사 및 읽기 → main.py 의 NodeSchema.name == 폴더명 검증 → req.txt 파싱 → 등록 요청
      (POST /admin/custom-node-ci/register) → 작업 polling (GET .../tasks/{id})
-     → 폴링 중 401 이면 재인증
+     → 완료 후 ui.js 게시 (PUT /admin/custom-node-ci/ui/{node_name})
+     ui.js 만 변경되면 노드 등록을 건너뛴다.
   4. 모든 폴더 성공 시 exit 0, 하나라도 실패하면 exit 1 (폴더별 결과 리포트)
 
-레포 레이아웃은 ``<folder>/main.py`` + ``<folder>/req.txt`` (req.txt 는 선택).
+레포 레이아웃은 ``<folder>/main.py``, 선택 파일은 ``req.txt`` 와 ``ui.js``.
 node identity 는 main.py 의 NodeSchema.name 이며 폴더는 그룹/위치만 제공한다.
 """
 
@@ -18,6 +19,8 @@ import argparse
 import ast
 import json
 import os
+import re
+import stat
 import sys
 import time
 import urllib.error
@@ -30,11 +33,16 @@ from ai_canvas_sdk.cli.utils import git_changes
 TOKEN_PATH = "/admin/custom-node-ci/token"
 REGISTER_PATH = "/admin/custom-node-ci/register"
 TASK_PATH = "/admin/custom-node-ci/tasks/{task_id}"
+UI_PATH = "/admin/custom-node-ci/ui/{node_name}"
 
 DEFAULT_POLL_INTERVAL = 3.0
 DEFAULT_POLL_TIMEOUT = 600.0
 _MAX_REAUTH = 3
 _HTTP_TIMEOUT = 30.0  # urlopen connect/read 타임아웃(초) — 백엔드 hang 시 폴링 루프와 무관하게 read 중단
+_UI_UPLOAD_TIMEOUT = 120.0
+_MAX_UI_BYTES = 5 * 1024 * 1024
+_UI_NODE_NAME = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_UI_RESULTS = ("created", "updated", "unchanged")
 
 TERMINAL_OK = "completed"
 TERMINAL_FAIL = {"failed", "deleted"}
@@ -43,10 +51,11 @@ TERMINAL_FAIL = {"failed", "deleted"}
 class RegisterError(Exception):
     """등록 경로에서 발생하는 복구 불가 오류."""
 
+
 class RegisterHTTPError(RegisterError):
     """HTTP 에러 상태 코드를 포함하는 등록 오류(예: 401 → 토큰 재발급 재시도)."""
 
-    def __init__(self, message: str, status: int, body: dict):
+    def __init__(self, message: str, status: int, body: dict | str):
         super().__init__(message)
         self.status = status
         self.body = body
@@ -65,7 +74,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
     parser.add_argument("--changed", action="store_true", help="git diff 로 변경된 top-level 노드 폴더만 등록")
     parser.add_argument("--base", help="diff base 커밋 SHA (--changed). 비었거나 all-zero 면 전체 등록")
     parser.add_argument("--head", help="diff head 커밋 SHA (--changed, default HEAD)")
-    parser.add_argument("--repo-root", default=".", help="레포 루트 (default: 현재 디렉터리)")
+    parser.add_argument(
+        "--repo-root", default=None,
+        help="레포 루트 (생략 시 --changed 는 현재 디렉터리, 단일 폴더는 대상 폴더의 부모)",
+    )
     parser.add_argument(
         "--base-url",
         default=os.environ.get("AI_CANVAS_BASE_URL"),
@@ -90,31 +102,35 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentPar
 # --------------------------------------------------------------------------- #
 # HTTP (stdlib urllib — 런타임 의존성 추가 없음)
 # --------------------------------------------------------------------------- #
-def _send(req: urllib.request.Request) -> tuple[int, dict]:
+def _send(req: urllib.request.Request, *, timeout: float = _HTTP_TIMEOUT) -> tuple[int, dict | str]:
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:  # noqa: S310 (신뢰된 backend base URL)
-            raw = resp.read().decode("utf-8")
-            status = getattr(resp, "status", None) or resp.getcode()
-            try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                # 200 인데 바디가 비-JSON(프록시 HTML 에러 페이지/불완전 응답 등) — traceback 대신 보존.
-                parsed = {"detail": raw}
-            return int(status), parsed
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8") if hasattr(e, "read") else ""
         try:
-            parsed = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            parsed = {"detail": raw}
-        return int(e.code), parsed
+            response = urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 (신뢰된 backend base URL)
+        except urllib.error.HTTPError as e:
+            response = e
+        with response as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(getattr(resp, "status", None) or resp.getcode())
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         # 네트워크 오류/타임아웃은 uncaught traceback 으로 새지 않고 RegisterError 로 변환한다
         # (다중노드 집계가 중단되지 않도록).
         raise RegisterError(f"네트워크 오류 ({req.full_url}): {e}") from e
 
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = raw
+    if isinstance(parsed, dict):
+        return status, parsed
+    # 오류 응답의 일반 텍스트는 JSON detail 필드와 구분한다.
+    return status, raw if status >= 400 else {"detail": raw}
 
-def _post_form(url: str, fields: dict) -> tuple[int, dict]:
+
+def _response_detail(body: dict | str) -> object:
+    return body.get("detail", body) if isinstance(body, dict) else body
+
+
+def _post_form(url: str, fields: dict) -> tuple[int, dict | str]:
     data = urllib.parse.urlencode(fields).encode("utf-8")
     req = urllib.request.Request(
         url, data=data, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"}
@@ -122,7 +138,7 @@ def _post_form(url: str, fields: dict) -> tuple[int, dict]:
     return _send(req)
 
 
-def _post_json(url: str, payload: dict, token: str) -> tuple[int, dict]:
+def _post_json(url: str, payload: dict, token: str) -> tuple[int, dict | str]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -133,7 +149,17 @@ def _post_json(url: str, payload: dict, token: str) -> tuple[int, dict]:
     return _send(req)
 
 
-def _get(url: str, token: str) -> tuple[int, dict]:
+def _put_bytes(url: str, data: bytes, token: str) -> tuple[int, dict | str]:
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="PUT",
+        headers={"Content-Type": "application/javascript", "Authorization": f"Bearer {token}"},
+    )
+    return _send(req, timeout=_UI_UPLOAD_TIMEOUT)
+
+
+def _get(url: str, token: str) -> tuple[int, dict | str]:
     req = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {token}"})
     return _send(req)
 
@@ -143,20 +169,20 @@ def acquire_token(base_url: str, client_id: str, client_secret: str) -> str:
         base_url.rstrip("/") + TOKEN_PATH,
         {"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
     )
-    token = body.get("access_token")
+    token = body.get("access_token") if isinstance(body, dict) else None
     if status != 200 or not token:
-        raise RegisterError(f"토큰 발급 실패 (HTTP {status}): {body.get('detail', body)}")
+        raise RegisterError(f"토큰 발급 실패 (HTTP {status}): {_response_detail(body)}")
     return token
 
 
-def register_node(base_url: str, token: str, source_code: str, dependencies: list[str]) -> str:
+def register_node(base_url: str, token: str, source_code: str, dependencies: list[str]) -> tuple[str, str | None]:
     status, body = _post_json(
         base_url.rstrip("/") + REGISTER_PATH,
         {"source_code": source_code, "dependencies": dependencies},
         token,
     )
-    if status not in (200, 201):
-        raise RegisterHTTPError(f"등록 요청 실패 (HTTP {status}): {body.get('detail', body)}", status, body)
+    if status not in (200, 201) or not isinstance(body, dict):
+        raise RegisterHTTPError(f"등록 요청 실패 (HTTP {status}): {_response_detail(body)}", status, body)
     # backend 가 즉시 FAILED 를 돌려줄 수 있다(예: M-A admin-소스 거부).
     st = str(body.get("status") or "").lower()
     if st in TERMINAL_FAIL:
@@ -164,7 +190,7 @@ def register_node(base_url: str, token: str, source_code: str, dependencies: lis
     task_id = body.get("taskId") or body.get("task_id")
     if not task_id:
         raise RegisterError(f"등록 응답에 taskId 가 없습니다: {body}")
-    return task_id
+    return task_id, body.get("nodeName", body.get("node_name"))
 
 
 def poll_task(base_url: str, token: str, task_id: str, *, interval: float, timeout: float, reauth) -> str:
@@ -179,8 +205,8 @@ def poll_task(base_url: str, token: str, task_id: str, *, interval: float, timeo
             reauth_count += 1
             token = reauth()
             continue
-        if status != 200:
-            raise RegisterError(f"상태 조회 실패 (HTTP {status}): {body.get('detail', body)}")
+        if status != 200 or not isinstance(body, dict):
+            raise RegisterError(f"상태 조회 실패 (HTTP {status}): {_response_detail(body)}")
         st = str(body.get("status") or "").lower()
         if st == TERMINAL_OK:
             return st
@@ -189,6 +215,18 @@ def poll_task(base_url: str, token: str, task_id: str, *, interval: float, timeo
         if time.monotonic() >= deadline:
             raise RegisterError(f"등록 타임아웃 ({timeout}s, 마지막 status={st or 'unknown'})")
         time.sleep(interval)
+
+
+def _ui_error(status: int, body: dict | str) -> str:
+    if isinstance(body, dict) and "code" in body:
+        msg = body.get("msg")
+        detail = (msg.get("ko") or msg.get("en") or body) if isinstance(msg, dict) else body
+        if str(body["code"]) == "404119":
+            return f"{detail} (같은 이름의 노드가 등록돼 있지 않다)"
+        return str(detail)
+    if status == 404 and body == {"detail": "Not Found"}:
+        return "backend 에 UI CI 경로가 없다. backend 버전과 base URL 을 확인한다"
+    return f"HTTP {status}: {_response_detail(body)}"
 
 
 # --------------------------------------------------------------------------- #
@@ -219,8 +257,7 @@ def extract_node_name(main_py: Path) -> str | None:
 
     노드 모듈을 exec-load 하지 않으므로 CI 러너에 노드의 third-party 의존성이 설치돼
     있지 않아도 동작한다(미설치가 거짓 실패가 되지 않음). name 이 문자열 리터럴이 아니라
-    동적으로 계산되는 경우 ``None`` 을 반환하고, 호출자는 폴더명 검증을 건너뛴 뒤 backend
-    (CNE 스키마 추출)에 식별자 검증을 위임한다.
+    동적으로 계산되는 경우 ``None`` 을 반환한다.
     """
     try:
         tree = ast.parse(main_py.read_text(encoding="utf-8"))
@@ -250,8 +287,8 @@ def register_one_folder(
     reauth,
     interval: float,
     timeout: float,
-) -> None:
-    """단일 노드 폴더를 등록한다. 실패 시 RegisterError 를 던진다."""
+) -> str | None:
+    """노드 등록 완료 후 backend 응답의 노드 이름을 반환한다."""
     main_py = folder / "main.py"
     if not main_py.is_file():
         raise RegisterError(f"main.py 가 없습니다: {folder}")
@@ -271,41 +308,112 @@ def register_one_folder(
     source_code = main_py.read_text(encoding="utf-8")
 
     try:
-        task_id = register_node(base_url, get_token(), source_code, dependencies)
+        task_id, registered_name = register_node(base_url, get_token(), source_code, dependencies)
     except RegisterHTTPError as e:
         if e.status != 401:
             raise
         # 앞선 노드의 긴 폴링 동안 단기 TTL 토큰이 만료된 경우 → 재발급 후 1회 재시도.
         print("[INFO] 등록 요청 중 401 — 토큰 재발급 후 재시도합니다.")
-        task_id = register_node(base_url, reauth(), source_code, dependencies)
+        task_id, registered_name = register_node(base_url, reauth(), source_code, dependencies)
     poll_task(base_url, get_token(), task_id, interval=interval, timeout=timeout, reauth=reauth)
+    return registered_name
 
 
-def _resolve_folders(args: argparse.Namespace) -> list[Path]:
-    repo_root = args.repo_root
+def _read_ui_file(ui_path: Path, repo_root: Path) -> bytes | None:
+    try:
+        info = ui_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RegisterError(f"ui.js 읽기 실패: {e}") from e
+
+    if not stat.S_ISREG(info.st_mode):
+        raise RegisterError("ui.js 는 심볼릭 링크가 아닌 일반 파일이어야 합니다.")
+
+    try:
+        if ui_path.parent.is_symlink():
+            raise RegisterError("노드 폴더는 심볼릭 링크일 수 없습니다.")
+        if not ui_path.resolve().is_relative_to(repo_root.resolve()):
+            raise RegisterError("ui.js 는 --repo-root 안에 있어야 합니다.")
+        if info.st_size > _MAX_UI_BYTES:
+            raise RegisterError("ui.js 크기가 5 MiB 를 초과합니다.")
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(ui_path, flags), "rb") as file:
+            if not os.path.samestat(info, os.fstat(file.fileno())):
+                raise RegisterError("검사 후 ui.js 파일이 변경되었습니다.")
+            data = file.read(_MAX_UI_BYTES + 1)
+    except (OSError, RuntimeError) as e:
+        raise RegisterError(f"ui.js 읽기 실패: {e}") from e
+    if len(data) > _MAX_UI_BYTES:
+        raise RegisterError("ui.js 크기가 5 MiB 를 초과합니다.")
+    return data
+
+
+def _publish_folder_ui(
+    folder: Path,
+    *,
+    data: bytes | None,
+    ui_only: bool,
+    registered_name: str | None,
+    base_url: str,
+    get_token,
+    reauth,
+) -> str:
+    if data is None:
+        if ui_only:
+            print(f"[INFO] {folder.name}: ui.js 삭제됨 — 서버 UI 는 유지된다")
+        return "none"
+
+    if ui_only:
+        node_name = extract_node_name(folder / "main.py")
+        if node_name is None:
+            raise RegisterError("NodeSchema.name 을 정적으로 추출할 수 없습니다.")
+    else:
+        node_name = registered_name if registered_name is not None else folder.name
+    if node_name != folder.name:
+        raise RegisterError(f"ui.js 대상 이름 불일치 (폴더명 {folder.name!r}, 노드 이름 {node_name!r})")
+    if not _UI_NODE_NAME.fullmatch(node_name):
+        raise RegisterError("ui.js 대상 이름 형식 오류 (허용 형식: ^[A-Za-z0-9_-]{1,128}$)")
+
+    url = base_url.rstrip("/") + UI_PATH.format(node_name=node_name)
+    status, body = _put_bytes(url, data, get_token())
+    if status == 401:
+        print(f"[INFO] {folder.name}: ui.js 업로드 중 401 — 토큰 재발급 후 재시도합니다.")
+        status, body = _put_bytes(url, data, reauth())
+    if status != 200 or not isinstance(body, dict):
+        raise RegisterError(_ui_error(status, body))
+    result, version = body.get("result"), body.get("version")
+    if result not in _UI_RESULTS or not isinstance(version, str) or not version:
+        raise RegisterError(f"ui.js 업로드 응답이 올바르지 않습니다: {body}")
+    return f"{result} (v{version})"
+
+
+def _resolve_folders(args: argparse.Namespace) -> dict[Path, bool]:
+    """처리할 폴더와 ui.js 단독 변경 여부를 반환한다."""
     if args.changed:
+        repo_root = args.repo_root if args.repo_root is not None else "."
         if git_changes.is_unresolved_base(args.base):
             print("[INFO] base SHA 미해석(최초 push 등) — 모든 top-level 노드 폴더를 등록합니다.")
-            return [Path(repo_root) / name for name in git_changes.all_node_folders(repo_root)]
+            return dict.fromkeys((Path(repo_root) / name for name in git_changes.all_node_folders(repo_root)), False)
         try:
-            paths = git_changes.changed_paths(repo_root, args.base, args.head or "HEAD")
+            changes = git_changes.changed_files_by_folder(repo_root, args.base, args.head or "HEAD")
         except git_changes.GitDiffError as e:
             # 절대 silent 하게 넘어가지 않는다 — loud 하게 실패시킨다.
             raise RegisterError(f"git diff 실패 — 변경 폴더를 확정할 수 없습니다: {e}") from e
-        changed_dirs = git_changes.top_level_dirs(paths)
         node_folders = set(git_changes.all_node_folders(repo_root))
-        resolved: list[Path] = []
-        for d in changed_dirs:
-            if d in node_folders:
-                resolved.append(Path(repo_root) / d)
+        resolved: dict[Path, bool] = {}
+        for name, paths in sorted(changes.items()):
+            if name in node_folders:
+                resolved[Path(repo_root) / name] = paths == [f"{name}/ui.js"]
             else:
                 # 삭제된 폴더(작업트리에 main.py 없음) 또는 노드 폴더 아님 → 로그 후 skip (자동 해제 안 함)
-                print(f"[INFO] 건너뜀(노드 폴더 아님/삭제됨, main.py 없음): {d}")
+                print(f"[INFO] 건너뜀(노드 폴더 아님/삭제됨, main.py 없음): {name}: node=skipped ui=skipped")
         return resolved
     # 단일 폴더 모드
     if not args.target:
         raise RegisterError("등록할 폴더를 지정하거나 --changed 를 사용하세요.")
-    return [Path(args.target)]
+    return {Path(args.target): False}
 
 
 def run_register(args: argparse.Namespace) -> int:
@@ -345,34 +453,63 @@ def run_register(args: argparse.Namespace) -> int:
         return 2
 
     if not folders:
-        print("[INFO] 등록할 변경된 노드 폴더가 없습니다.")
+        print("[INFO] 처리할 변경된 노드 폴더가 없습니다.")
         return 0
 
-
-    results: list[tuple[str, bool, str]] = []
-    for folder in folders:
+    failed = 0
+    repo_root = Path(args.repo_root) if args.repo_root is not None else None
+    for folder, ui_only in folders.items():
         label = folder.name or str(folder)
+        node_status = "skipped"
+        registering_node = False
         try:
-            register_one_folder(
+            # resolve() 전에 검사해야 단일 target 의 심볼릭 링크를 식별할 수 있다.
+            if folder.is_symlink():
+                raise RegisterError("노드 폴더는 심볼릭 링크일 수 없습니다.")
+            if not args.changed:
+                try:
+                    folder = folder.resolve()
+                except RuntimeError as e:
+                    raise RegisterError(f"노드 폴더 경로 확인 실패: {e}") from e
+                label = folder.name or str(folder)
+
+            ui_data = _read_ui_file(folder / "ui.js", repo_root or folder.parent)
+            registered_name = None
+            if not ui_only:
+                registering_node = True
+                registered_name = register_one_folder(
+                    folder,
+                    base_url=base_url,
+                    get_token=get_token,
+                    reauth=reauth,
+                    interval=args.poll_interval,
+                    timeout=args.poll_timeout,
+                )
+                registering_node = False
+                node_status = TERMINAL_OK
+
+            ui_status = _publish_folder_ui(
                 folder,
+                data=ui_data,
+                ui_only=ui_only,
+                registered_name=registered_name,
                 base_url=base_url,
                 get_token=get_token,
                 reauth=reauth,
-                interval=args.poll_interval,
-                timeout=args.poll_timeout,
             )
-            results.append((label, True, "completed"))
-            print(f"[OK] {label}")
-        except RegisterError as e:
-            results.append((label, False, str(e)))
-            print(f"[FAIL] {label}: {e}", file=sys.stderr)
+        except (RegisterError, OSError, UnicodeError) as e:
+            failed += 1
+            if registering_node:
+                node_status, ui_status = f"failed: {e}", "skipped"
+            else:
+                ui_status = f"failed: {e}"
+            print(f"[FAIL] {label}: node={node_status} ui={ui_status}", file=sys.stderr)
+        else:
+            print(f"[OK] {label}: node={node_status} ui={ui_status}")
 
-    failed = [r for r in results if not r[1]]
     if failed:
-        print(f"\n[ERROR] {len(failed)}/{len(results)} 노드 폴더 등록 실패:", file=sys.stderr)
-        for name, _, msg in failed:
-            print(f"  - {name}: {msg}", file=sys.stderr)
+        print(f"\n[ERROR] {failed}/{len(folders)} 노드 폴더 처리 실패.", file=sys.stderr)
         return 1
 
-    print(f"\n[OK] {len(results)}개 노드 폴더 모두 등록 완료.")
+    print(f"\n[OK] {len(folders)}개 노드 폴더 모두 처리 완료.")
     return 0

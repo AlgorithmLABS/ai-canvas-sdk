@@ -171,6 +171,7 @@ print(result["weather"])
 
 - **secret 값을 로그로 출력하지 마세요.** `ctx.log_info(api_key)`, `print(api_key)` 등은 값이 실행 로그에 남아 유출됩니다. 로그에는 secret **이름**만 남기세요.
 - secret 값을 출력 포트 데이터(반환 `dict`)에 그대로 담지 마세요. 다음 노드와 화면에 노출됩니다.
+- **secret 을 실어 보내는 요청의 주소는 코드에 고정하세요.** 주소를 파라미터로 받으면 노드를 쓰는 사람이 자기 서버 주소를 넣어 secret 을 받아 갈 수 있습니다. 같은 이유로 그 요청은 리다이렉트를 따르지 않게 하세요(`requests` 는 `allow_redirects=False`).
 - `required_secrets`에는 **실제로 사용하는 secret만** 선언하세요. 플랫폼은 선언된 것만 주입합니다.
 
 ## 자주 발생하는 오류
